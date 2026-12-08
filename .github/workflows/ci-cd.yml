@@ -1,0 +1,68 @@
+name: ci-cd
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  IMAGE_TAG: ${{ github.sha }}
+
+jobs:
+  test-and-lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install ruff==0.15.* pytest pyjwt httpx
+      - run: ruff check services tests
+      - run: pytest -q tests/unit
+      - name: End-to-end test on a local stack
+        run: |
+          docker compose up -d --build --wait
+          python tests/e2e.py
+          docker compose down -v
+      - uses: hashicorp/setup-terraform@v3
+      - name: Terraform fmt and validate
+        env:
+          TF_CLI_CONFIG_FILE: ${{ github.workspace }}/terraform/terraform.rc
+        run: |
+          terraform fmt -check -recursive terraform
+          for e in dev prod; do
+            terraform -chdir=terraform/environments/$e init -backend=false
+            terraform -chdir=terraform/environments/$e validate
+          done
+
+  build-and-push:
+    needs: test-and-lint
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push' && vars.REGISTRY_ID != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Log in to Yandex Container Registry (sa-ci)
+        run: echo "$YC_CI_KEY" | docker login --username json_key --password-stdin cr.yandex
+        env:
+          YC_CI_KEY: ${{ secrets.YC_CI_KEY }}
+      - run: bash scripts/build-push.sh "${{ vars.REGISTRY_ID }}" "$IMAGE_TAG"
+
+  deploy:
+    needs: build-and-push
+    runs-on: ubuntu-latest
+    concurrency: production
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/setup-kubectl@v4
+      - name: Install and configure yc
+        env:
+          YC_CI_KEY: ${{ secrets.YC_CI_KEY }}
+        run: |
+          curl -sSL https://storage.yandexcloud.net/yandexcloud-yc/install.sh | bash -s -- -n
+          echo "$HOME/yandex-cloud/bin" >> "$GITHUB_PATH"
+          printf '%s' "$YC_CI_KEY" > "$RUNNER_TEMP/key.json"
+          "$HOME/yandex-cloud/bin/yc" config profile create ci
+          "$HOME/yandex-cloud/bin/yc" config set service-account-key "$RUNNER_TEMP/key.json"
+          "$HOME/yandex-cloud/bin/yc" config set folder-id "${{ vars.FOLDER_ID }}"
+      - name: Rolling update
+        env:
+          LOCKBOX_SECRET_ID: ${{ vars.LOCKBOX_SECRET_ID }}
+        run: bash scripts/deploy.sh "$IMAGE_TAG"

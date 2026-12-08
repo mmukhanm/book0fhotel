@@ -1,0 +1,12 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: app-config
+  namespace: hotel
+data:
+  DB_PORT: "6432"
+  DB_SSLMODE: "verify-full"
+  AUTH_URL: "http://auth-service"
+  WORKER_URL: "http://worker-service"
+  SWEEP_SECONDS: "30"
+  APP_VERSION: "__IMAGE_TAG__"

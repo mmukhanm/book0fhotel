@@ -1,0 +1,11 @@
+.terraform/
+*.tfstate*
+*.tfvars
+.build/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+*.json.key
+sa-*.json
+.env
