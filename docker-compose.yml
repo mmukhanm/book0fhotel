@@ -45,7 +45,6 @@ services:
       JWT_SECRET: local-only-jwt-secret-0123456789abcdef
       ADMIN_EMAIL: admin@hotel.kz
       ADMIN_PASSWORD: local-admin-password
-    ports: ["127.0.0.1:8081:8000"]
     depends_on: { postgres: { condition: service_healthy } }
     healthcheck: &hc
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health/ready')"]
@@ -60,7 +59,6 @@ services:
       AUTH_URL: http://auth-service:8000
       WORKER_URL: http://worker-service:8000
       S3_PUBLIC_ENDPOINT: http://localhost:5000
-    ports: ["127.0.0.1:8080:8000"]
     depends_on:
       postgres: { condition: service_healthy }
       s3: { condition: service_healthy }

@@ -11,8 +11,8 @@ import uuid
 from datetime import date, timedelta
 
 CLOUD = sys.argv[1].rstrip("/") if len(sys.argv) > 1 else None
-AUTH = CLOUD or os.getenv("E2E_AUTH_URL", "http://localhost:8081")
-CORE = CLOUD or os.getenv("E2E_CORE_URL", "http://localhost:8080")
+# Locally the gateway plays the load balancer, so both APIs share one address.
+AUTH = CORE = CLOUD or os.getenv("E2E_URL", "http://localhost:8000")
 # The cloud stand uses a self-signed certificate.
 CONTEXT = ssl._create_unverified_context() if CLOUD else None
 
