@@ -8,7 +8,7 @@ from uuid import uuid4
 
 import httpx
 import psycopg
-from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException
+from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Request
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, model_validator
 
@@ -78,6 +78,13 @@ class HotelIn(BaseModel):
     city: str = Field(min_length=2, max_length=60)
     stars: int = Field(ge=1, le=5)
     description: str = Field(default="", max_length=1000)
+    address: str = Field(default="", max_length=200)
+    amenities: list[str] = Field(default_factory=list, max_length=12)
+    image_url: str = Field(default="", max_length=500, pattern=r"^(https://\S+)?$")
+
+    def values(self) -> tuple:
+        return (self.name, self.city, self.stars, self.description, self.address,
+                self.amenities, self.image_url)
 
 
 class RoomIn(BaseModel):
@@ -112,7 +119,7 @@ def ready():
 
 
 HOTEL_SELECT = """
-SELECT h.id, h.name, h.city, h.stars, h.description,
+SELECT h.id, h.name, h.city, h.stars, h.description, h.address, h.amenities, h.image_url,
        (SELECT min(price_per_night) FROM rooms r WHERE r.hotel_id = h.id) AS price_from,
        (SELECT round(avg(rating), 1)::float FROM reviews v WHERE v.hotel_id = h.id) AS rating,
        (SELECT count(*) FROM reviews v WHERE v.hotel_id = h.id) AS reviews_count
@@ -121,9 +128,24 @@ FROM hotels h
 
 
 @app.get("/api/hotels")
-def hotels():
+def hotels(check_in: date | None = None, check_out: date | None = None):
     with pool.connection() as conn:
-        return conn.execute(HOTEL_SELECT + " ORDER BY h.id").fetchall()
+        rows = conn.execute(HOTEL_SELECT + " ORDER BY h.stars DESC, h.id").fetchall()
+        if check_in and check_out and check_out > check_in:
+            free = {
+                r["hotel_id"]: r["free"]
+                for r in conn.execute(
+                    "SELECT r.hotel_id, count(*) AS free FROM rooms r WHERE NOT EXISTS ("
+                    "  SELECT 1 FROM bookings b WHERE b.room_id = r.id "
+                    "  AND b.status <> 'cancelled' "
+                    "  AND daterange(b.check_in, b.check_out) && daterange(%s, %s)"
+                    ") GROUP BY r.hotel_id",
+                    (check_in, check_out),
+                ).fetchall()
+            }
+            for row in rows:
+                row["free_rooms"] = free.get(row["id"], 0)
+    return rows
 
 
 @app.get("/api/hotels/{hotel_id}")
@@ -133,6 +155,18 @@ def hotel(hotel_id: int):
     if not row:
         raise HTTPException(404, "hotel not found")
     return row
+
+
+@app.get("/api/reviews/latest")
+def latest_reviews():
+    """Best recent reviews for the home page."""
+    with pool.connection() as conn:
+        return conn.execute(
+            "SELECT v.id, v.rating, coalesce(v.translated_text, v.original_text) AS text, "
+            "h.id AS hotel_id, h.name AS hotel, h.city "
+            "FROM reviews v JOIN hotels h ON h.id = v.hotel_id "
+            "WHERE v.rating >= 4 ORDER BY v.id DESC LIMIT 3"
+        ).fetchall()
 
 
 @app.get("/api/hotels/{hotel_id}/rooms")
@@ -289,6 +323,25 @@ def stats(_: dict = Depends(admin_user)):
         ).fetchone()
 
 
+@app.get("/api/admin/charts")
+def charts(_: dict = Depends(admin_user)):
+    with pool.connection() as conn:
+        daily = conn.execute(
+            "SELECT d::date AS day, count(b.id) AS bookings "
+            "FROM generate_series(current_date - 13, current_date, interval '1 day') d "
+            "LEFT JOIN bookings b ON b.created_at::date = d::date "
+            "GROUP BY d ORDER BY d"
+        ).fetchall()
+        by_hotel = conn.execute(
+            "SELECT h.name AS hotel, "
+            "coalesce(sum((b.check_out - b.check_in) * r.price_per_night), 0) AS revenue "
+            "FROM hotels h LEFT JOIN rooms r ON r.hotel_id = h.id "
+            "LEFT JOIN bookings b ON b.room_id = r.id AND b.status = 'confirmed' "
+            "GROUP BY h.id, h.name ORDER BY revenue DESC, h.name LIMIT 8"
+        ).fetchall()
+    return {"daily": daily, "by_hotel": by_hotel}
+
+
 @app.get("/api/admin/bookings")
 def all_bookings(_: dict = Depends(admin_user)):
     with pool.connection() as conn:
@@ -303,12 +356,28 @@ def add_hotel(body: HotelIn, _: dict = Depends(admin_user)):
     try:
         with pool.connection() as conn:
             return conn.execute(
-                "INSERT INTO hotels (name, city, stars, description) "
-                "VALUES (%s, %s, %s, %s) RETURNING id",
-                (body.name, body.city, body.stars, body.description),
+                "INSERT INTO hotels (name, city, stars, description, address, amenities, "
+                "image_url) VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING id",
+                body.values(),
             ).fetchone()
     except psycopg.errors.UniqueViolation as exc:
         raise HTTPException(409, "hotel with this name already exists") from exc
+
+
+@app.put("/api/admin/hotels/{hotel_id}")
+def edit_hotel(hotel_id: int, body: HotelIn, _: dict = Depends(admin_user)):
+    try:
+        with pool.connection() as conn:
+            row = conn.execute(
+                "UPDATE hotels SET name = %s, city = %s, stars = %s, description = %s, "
+                "address = %s, amenities = %s, image_url = %s WHERE id = %s RETURNING id",
+                (*body.values(), hotel_id),
+            ).fetchone()
+    except psycopg.errors.UniqueViolation as exc:
+        raise HTTPException(409, "hotel with this name already exists") from exc
+    if not row:
+        raise HTTPException(404, "hotel not found")
+    return row
 
 
 def delete_row(table: str, row_id: int) -> dict:
@@ -374,6 +443,15 @@ def all_reviews(_: dict = Depends(admin_user)):
 @app.delete("/api/admin/reviews/{review_id}")
 def remove_review(review_id: int, _: dict = Depends(admin_user)):
     return delete_row("reviews", review_id)
+
+
+@app.middleware("http")
+async def revalidate_site(request: Request, call_next):
+    """Browsers must re-check the site's files, so an update is visible right after a rollout."""
+    response = await call_next(request)
+    if not request.url.path.startswith(("/api/", "/health/")):
+        response.headers["Cache-Control"] = "no-cache"
+    return response
 
 
 # The website. Mounted last so that API routes take precedence.

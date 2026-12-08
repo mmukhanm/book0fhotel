@@ -43,7 +43,7 @@ expect("login", status == 200)
 token = login["access_token"]
 
 hotels = call("GET", f"{CORE}/api/hotels")[1]
-expect("hotels are listed", len(hotels) == 3)
+expect("hotels are listed", len(hotels) >= 3)
 rooms = call("GET", f"{CORE}/api/hotels/{hotels[0]['id']}/rooms")[1]
 start = date.today() + timedelta(days=30 + uuid.uuid4().int % 3000)
 booking = {
@@ -90,6 +90,7 @@ if admin_password:
     admin = login["access_token"]
     expect("admin sees statistics", call("GET", f"{CORE}/api/admin/stats", token=admin)[0] == 200)
     expect("admin sees users", call("GET", f"{AUTH}/auth/users", token=admin)[0] == 200)
+    expect("admin sees charts", call("GET", f"{CORE}/api/admin/charts", token=admin)[0] == 200)
     name = f"Test Hotel {uuid.uuid4().hex[:6]}"
     status, added = call(
         "POST", f"{CORE}/api/admin/hotels", {"name": name, "city": "Taraz", "stars": 3}, admin
@@ -100,6 +101,11 @@ if admin_password:
         "POST", f"{CORE}/api/admin/hotels/{added['id']}/rooms", room_data, admin
     )
     expect("admin adds a room", status == 201)
+    edited = {"name": name, "city": "Taraz", "stars": 4, "amenities": ["wifi"]}
+    expect(
+        "admin edits the hotel",
+        call("PUT", f"{CORE}/api/admin/hotels/{added['id']}", edited, admin)[0] == 200,
+    )
     price_url = f"{CORE}/api/admin/rooms/{room['id']}"
     expect(
         "admin changes the price",

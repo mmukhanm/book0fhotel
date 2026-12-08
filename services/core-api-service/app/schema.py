@@ -45,21 +45,40 @@ CREATE TABLE IF NOT EXISTS reviews (
 );
 
 ALTER TABLE hotels ADD COLUMN IF NOT EXISTS description TEXT NOT NULL DEFAULT '';
+ALTER TABLE hotels ADD COLUMN IF NOT EXISTS address TEXT NOT NULL DEFAULT '';
+ALTER TABLE hotels ADD COLUMN IF NOT EXISTS amenities TEXT[] NOT NULL DEFAULT '{}';
+ALTER TABLE hotels ADD COLUMN IF NOT EXISTS image_url TEXT NOT NULL DEFAULT '';
 
 -- Demo data is added only to an empty database, so the administrator's changes survive restarts.
 WITH new_hotels AS (
-    INSERT INTO hotels (name, city, stars, description)
-    SELECT * FROM (VALUES
-        ('Alatau Grand', 'Almaty', 5, 'Отель у подножия гор: спа, ресторан и вид на Заилийский Алатау.'),
-        ('Esil Riverside', 'Astana', 4, 'На набережной Есиля, в пешей доступности от делового центра.'),
-        ('Caspian View', 'Aktau', 3, 'Тихий отель на берегу Каспия с завтраком на террасе.')
-    ) AS demo(name, city, stars, description)
+    INSERT INTO hotels (name, city, stars, address, amenities, description)
+    SELECT name, city, stars, address, string_to_array(amenities, ','), description FROM (VALUES
+        ('Alatau Grand', 'Almaty', 5, 'пр. Достык, 240', 'wifi,breakfast,spa,pool,parking,gym',
+         'Отель у подножия гор: спа-центр, крытый бассейн и вид на Заилийский Алатау. '
+         'До катка Медеу двадцать минут на машине.'),
+        ('Esil Riverside', 'Astana', 4, 'наб. Есиля, 8', 'wifi,breakfast,parking,gym,conference',
+         'Современный отель на набережной в пешей доступности от делового центра '
+         'и монумента Байтерек.'),
+        ('Caspian View', 'Aktau', 3, '14-й микрорайон, 12', 'wifi,breakfast,parking,sea',
+         'Тихий отель на берегу Каспия: завтрак на террасе и собственный спуск к морю.'),
+        ('Turkistan Palace', 'Turkistan', 5, 'ул. Тауке хана, 3',
+         'wifi,breakfast,spa,pool,parking',
+         'Восточная архитектура и внутренний двор с фонтанами рядом с мавзолеем '
+         'Ходжи Ахмеда Ясави.'),
+        ('Burabay Pines', 'Burabay', 4, 'ул. Кенесары, 45', 'wifi,breakfast,spa,parking',
+         'Деревянные корпуса среди соснового леса на берегу озера. Прогулочные тропы '
+         'начинаются от крыльца.'),
+        ('Shymkent Garden', 'Shymkent', 4, 'пр. Тауке хана, 31',
+         'wifi,breakfast,pool,parking,conference',
+         'Зелёный городской отель с летним бассейном и чайханой в саду.')
+    ) AS demo(name, city, stars, address, amenities, description)
     WHERE NOT EXISTS (SELECT 1 FROM hotels)
-    RETURNING id
+    RETURNING id, stars
 )
 INSERT INTO rooms (hotel_id, number, kind, price_per_night)
-SELECT h.id, r.number, r.kind, r.price
+SELECT h.id, r.number, r.kind, r.price + (h.stars - 3) * r.step
 FROM new_hotels h
-CROSS JOIN (VALUES ('101', 'standard', 25000), ('102', 'standard', 25000),
-                   ('201', 'deluxe', 45000), ('301', 'suite', 80000)) AS r(number, kind, price);
+CROSS JOIN (VALUES ('101', 'standard', 18000, 5000), ('102', 'standard', 18000, 5000),
+                   ('201', 'deluxe', 32000, 9000), ('301', 'suite', 55000, 15000))
+     AS r(number, kind, price, step);
 """
