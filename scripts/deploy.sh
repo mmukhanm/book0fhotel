@@ -22,7 +22,8 @@ secret() { # name KEY=value...
 
 kubectl apply -f k8s/00-namespace.yaml
 db=("DB_HOST=$(get DB_HOST)" "DB_NAME=$(get DB_NAME)" "DB_USER=$(get DB_USER)" "DB_PASSWORD=$(get DB_PASSWORD)")
-secret auth-service-secret "${db[@]}" "JWT_SECRET=$(get JWT_SECRET)"
+secret auth-service-secret "${db[@]}" "JWT_SECRET=$(get JWT_SECRET)" \
+  "ADMIN_EMAIL=$(get ADMIN_EMAIL)" "ADMIN_PASSWORD=$(get ADMIN_PASSWORD)"
 secret core-api-service-secret "${db[@]}" "INTERNAL_TOKEN=$(get INTERNAL_TOKEN)" \
   "RAW_BUCKET=$(get RAW_BUCKET)" "PROCESSED_BUCKET=$(get PROCESSED_BUCKET)" \
   "S3_ACCESS_KEY=$(get CORE_API_ACCESS_KEY)" "S3_SECRET_KEY=$(get CORE_API_SECRET_KEY)"

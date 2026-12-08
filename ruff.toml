@@ -1,4 +1,8 @@
 line-length = 100
 
+[lint.per-file-ignores]
+# demo data in SQL
+"services/core-api-service/app/schema.py" = ["E501"]
+
 [lint]
 select = ["E", "F", "I", "UP"]

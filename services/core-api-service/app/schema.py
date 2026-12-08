@@ -44,16 +44,22 @@ CREATE TABLE IF NOT EXISTS reviews (
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
-INSERT INTO hotels (name, city, stars) VALUES
-    ('Alatau Grand', 'Almaty', 5),
-    ('Esil Riverside', 'Astana', 4),
-    ('Caspian View', 'Aktau', 3)
-ON CONFLICT (name) DO NOTHING;
+ALTER TABLE hotels ADD COLUMN IF NOT EXISTS description TEXT NOT NULL DEFAULT '';
 
+-- Demo data is added only to an empty database, so the administrator's changes survive restarts.
+WITH new_hotels AS (
+    INSERT INTO hotels (name, city, stars, description)
+    SELECT * FROM (VALUES
+        ('Alatau Grand', 'Almaty', 5, 'Отель у подножия гор: спа, ресторан и вид на Заилийский Алатау.'),
+        ('Esil Riverside', 'Astana', 4, 'На набережной Есиля, в пешей доступности от делового центра.'),
+        ('Caspian View', 'Aktau', 3, 'Тихий отель на берегу Каспия с завтраком на террасе.')
+    ) AS demo(name, city, stars, description)
+    WHERE NOT EXISTS (SELECT 1 FROM hotels)
+    RETURNING id
+)
 INSERT INTO rooms (hotel_id, number, kind, price_per_night)
 SELECT h.id, r.number, r.kind, r.price
-FROM hotels h
+FROM new_hotels h
 CROSS JOIN (VALUES ('101', 'standard', 25000), ('102', 'standard', 25000),
-                   ('201', 'deluxe', 45000), ('301', 'suite', 80000)) AS r(number, kind, price)
-ON CONFLICT (hotel_id, number) DO NOTHING;
+                   ('201', 'deluxe', 45000), ('301', 'suite', 80000)) AS r(number, kind, price);
 """

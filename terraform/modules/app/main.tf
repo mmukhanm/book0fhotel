@@ -74,6 +74,11 @@ resource "random_password" "internal" {
   special = false
 }
 
+resource "random_password" "admin" {
+  length  = 20
+  special = false
+}
+
 resource "yandex_iam_service_account_api_key" "logging" {
   service_account_id = module.iam.ids["logging"]
   scopes             = ["yc.monium.telemetry.write"]
@@ -92,6 +97,8 @@ locals {
     DB_PASSWORD         = module.db.password
     JWT_SECRET          = random_password.jwt.result
     INTERNAL_TOKEN      = random_password.internal.result
+    ADMIN_EMAIL         = "admin@hotel.kz"
+    ADMIN_PASSWORD      = random_password.admin.result
     RAW_BUCKET          = module.storage.raw_bucket
     PROCESSED_BUCKET    = module.storage.processed_bucket
     CORE_API_ACCESS_KEY = module.storage.keys.core_api_access_key

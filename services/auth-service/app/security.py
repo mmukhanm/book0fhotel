@@ -19,8 +19,13 @@ def verify_password(password: str, stored: str) -> bool:
     return hmac.compare_digest(hash_password(password, bytes.fromhex(salt_hex)), stored)
 
 
-def issue_token(user_id: int, email: str) -> str:
-    payload = {"sub": str(user_id), "email": email, "exp": int(time.time()) + TOKEN_TTL_SECONDS}
+def issue_token(user_id: int, email: str, role: str = "user") -> str:
+    payload = {
+        "sub": str(user_id),
+        "email": email,
+        "role": role,
+        "exp": int(time.time()) + TOKEN_TTL_SECONDS,
+    }
     return jwt.encode(payload, os.environ["JWT_SECRET"], algorithm="HS256")
 
 

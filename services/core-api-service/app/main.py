@@ -3,11 +3,13 @@ import logging
 import os
 from contextlib import asynccontextmanager
 from datetime import date
+from pathlib import Path
 from uuid import uuid4
 
 import httpx
 import psycopg
 from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, model_validator
 
 from . import db, storage
@@ -46,6 +48,12 @@ def current_user(authorization: str = Header(default="")) -> dict:
     return resp.json()
 
 
+def admin_user(user: dict = Depends(current_user)) -> dict:
+    if user.get("role") != "admin":
+        raise HTTPException(403, "administrators only")
+    return user
+
+
 class BookingIn(BaseModel):
     room_id: int
     check_in: date
@@ -55,6 +63,8 @@ class BookingIn(BaseModel):
     def check_dates(self):
         if self.check_out <= self.check_in:
             raise ValueError("check_out must be after check_in")
+        if self.check_in < date.today():
+            raise ValueError("check_in is in the past")
         return self
 
 
@@ -63,8 +73,25 @@ class ReviewIn(BaseModel):
     text: str = Field(min_length=3, max_length=2000)
 
 
-@app.get("/")
-def index():
+class HotelIn(BaseModel):
+    name: str = Field(min_length=2, max_length=100)
+    city: str = Field(min_length=2, max_length=60)
+    stars: int = Field(ge=1, le=5)
+    description: str = Field(default="", max_length=1000)
+
+
+class RoomIn(BaseModel):
+    number: str = Field(min_length=1, max_length=10)
+    kind: str = Field(pattern="^(standard|deluxe|suite)$")
+    price_per_night: int = Field(gt=0, le=10_000_000)
+
+
+class PriceIn(BaseModel):
+    price_per_night: int = Field(gt=0, le=10_000_000)
+
+
+@app.get("/api/version")
+def version():
     return {"service": "hotel-booking", "version": os.getenv("APP_VERSION", "dev")}
 
 
@@ -84,20 +111,50 @@ def ready():
     return {"status": "ready"}
 
 
+HOTEL_SELECT = """
+SELECT h.id, h.name, h.city, h.stars, h.description,
+       (SELECT min(price_per_night) FROM rooms r WHERE r.hotel_id = h.id) AS price_from,
+       (SELECT round(avg(rating), 1)::float FROM reviews v WHERE v.hotel_id = h.id) AS rating,
+       (SELECT count(*) FROM reviews v WHERE v.hotel_id = h.id) AS reviews_count
+FROM hotels h
+"""
+
+
 @app.get("/api/hotels")
 def hotels():
     with pool.connection() as conn:
-        return conn.execute("SELECT id, name, city, stars FROM hotels ORDER BY id").fetchall()
+        return conn.execute(HOTEL_SELECT + " ORDER BY h.id").fetchall()
+
+
+@app.get("/api/hotels/{hotel_id}")
+def hotel(hotel_id: int):
+    with pool.connection() as conn:
+        row = conn.execute(HOTEL_SELECT + " WHERE h.id = %s", (hotel_id,)).fetchone()
+    if not row:
+        raise HTTPException(404, "hotel not found")
+    return row
 
 
 @app.get("/api/hotels/{hotel_id}/rooms")
-def rooms(hotel_id: int):
+def rooms(hotel_id: int, check_in: date | None = None, check_out: date | None = None):
     with pool.connection() as conn:
-        return conn.execute(
+        rows = conn.execute(
             "SELECT id, number, kind, price_per_night FROM rooms "
             "WHERE hotel_id = %s ORDER BY number",
             (hotel_id,),
         ).fetchall()
+        if check_in and check_out and check_out > check_in:
+            busy = {
+                r["room_id"]
+                for r in conn.execute(
+                    "SELECT room_id FROM bookings WHERE status <> 'cancelled' "
+                    "AND daterange(check_in, check_out) && daterange(%s, %s)",
+                    (check_in, check_out),
+                ).fetchall()
+            }
+            for row in rows:
+                row["available"] = row["id"] not in busy
+    return rows
 
 
 def notify_worker(booking_id: int) -> None:
@@ -129,13 +186,19 @@ def create_booking(body: BookingIn, tasks: BackgroundTasks, user: dict = Depends
     return row
 
 
+BOOKING_SELECT = """
+SELECT b.id, b.user_id, b.room_id, b.check_in, b.check_out, b.status, b.voucher_key,
+       r.number AS room_number, r.kind AS room_kind, h.id AS hotel_id, h.name AS hotel,
+       (b.check_out - b.check_in) * r.price_per_night AS total
+FROM bookings b JOIN rooms r ON r.id = b.room_id JOIN hotels h ON h.id = r.hotel_id
+"""
+
+
 @app.get("/api/bookings")
 def my_bookings(user: dict = Depends(current_user)):
     with pool.connection() as conn:
         rows = conn.execute(
-            "SELECT id, room_id, check_in, check_out, status, voucher_key FROM bookings "
-            "WHERE user_id = %s ORDER BY id DESC",
-            (user["user_id"],),
+            BOOKING_SELECT + " WHERE b.user_id = %s ORDER BY b.id DESC", (user["user_id"],)
         ).fetchall()
     for row in rows:
         key = row.pop("voucher_key")
@@ -143,6 +206,20 @@ def my_bookings(user: dict = Depends(current_user)):
             storage.presigned("get_object", os.environ["PROCESSED_BUCKET"], key) if key else None
         )
     return rows
+
+
+@app.delete("/api/bookings/{booking_id}")
+def cancel_booking(booking_id: int, user: dict = Depends(current_user)):
+    """Guests cancel their own bookings, an administrator can cancel any."""
+    with pool.connection() as conn:
+        row = conn.execute(
+            "UPDATE bookings SET status = 'cancelled' "
+            "WHERE id = %s AND status <> 'cancelled' AND (user_id = %s OR %s) RETURNING id, status",
+            (booking_id, user["user_id"], user.get("role") == "admin"),
+        ).fetchone()
+    if not row:
+        raise HTTPException(404, "booking not found")
+    return row
 
 
 @app.post("/api/hotels/{hotel_id}/reviews", status_code=201)
@@ -189,3 +266,115 @@ def upload_url(user: dict = Depends(current_user)):
         "upload_url": storage.presigned("put_object", bucket, key),
         "expires_in": 600,
     }
+
+
+# ---------- administration ----------
+@app.get("/api/admin/stats")
+def stats(_: dict = Depends(admin_user)):
+    with pool.connection() as conn:
+        return conn.execute(
+            """
+            SELECT (SELECT count(*) FROM hotels) AS hotels,
+                   (SELECT count(*) FROM rooms) AS rooms,
+                   (SELECT count(*) FROM bookings WHERE status = 'pending') AS pending,
+                   (SELECT count(*) FROM bookings WHERE status = 'confirmed') AS confirmed,
+                   (SELECT count(*) FROM bookings WHERE status = 'cancelled') AS cancelled,
+                   (SELECT coalesce(sum((b.check_out - b.check_in) * r.price_per_night), 0)
+                    FROM bookings b JOIN rooms r ON r.id = b.room_id
+                    WHERE b.status = 'confirmed') AS revenue,
+                   (SELECT count(*) FROM reviews) AS reviews,
+                   (SELECT count(*) FROM reviews WHERE translated_text IS NULL) AS untranslated,
+                   (SELECT round(avg(rating), 1)::float FROM reviews) AS rating
+            """
+        ).fetchone()
+
+
+@app.get("/api/admin/bookings")
+def all_bookings(_: dict = Depends(admin_user)):
+    with pool.connection() as conn:
+        rows = conn.execute(BOOKING_SELECT + " ORDER BY b.id DESC LIMIT 500").fetchall()
+    for row in rows:
+        row.pop("voucher_key")
+    return rows
+
+
+@app.post("/api/admin/hotels", status_code=201)
+def add_hotel(body: HotelIn, _: dict = Depends(admin_user)):
+    try:
+        with pool.connection() as conn:
+            return conn.execute(
+                "INSERT INTO hotels (name, city, stars, description) "
+                "VALUES (%s, %s, %s, %s) RETURNING id",
+                (body.name, body.city, body.stars, body.description),
+            ).fetchone()
+    except psycopg.errors.UniqueViolation as exc:
+        raise HTTPException(409, "hotel with this name already exists") from exc
+
+
+def delete_row(table: str, row_id: int) -> dict:
+    # `table` is a constant from this module, never user input.
+    try:
+        with pool.connection() as conn:
+            row = conn.execute(f"DELETE FROM {table} WHERE id = %s RETURNING id", (row_id,))
+            found = row.fetchone()
+    except psycopg.errors.ForeignKeyViolation as exc:
+        raise HTTPException(409, "there are bookings for it") from exc
+    if not found:
+        raise HTTPException(404, "not found")
+    return found
+
+
+@app.delete("/api/admin/hotels/{hotel_id}")
+def remove_hotel(hotel_id: int, _: dict = Depends(admin_user)):
+    return delete_row("hotels", hotel_id)
+
+
+@app.post("/api/admin/hotels/{hotel_id}/rooms", status_code=201)
+def add_room(hotel_id: int, body: RoomIn, _: dict = Depends(admin_user)):
+    try:
+        with pool.connection() as conn:
+            return conn.execute(
+                "INSERT INTO rooms (hotel_id, number, kind, price_per_night) "
+                "VALUES (%s, %s, %s, %s) RETURNING id",
+                (hotel_id, body.number, body.kind, body.price_per_night),
+            ).fetchone()
+    except psycopg.errors.UniqueViolation as exc:
+        raise HTTPException(409, "room number already exists") from exc
+    except psycopg.errors.ForeignKeyViolation as exc:
+        raise HTTPException(404, "hotel not found") from exc
+
+
+@app.patch("/api/admin/rooms/{room_id}")
+def change_price(room_id: int, body: PriceIn, _: dict = Depends(admin_user)):
+    with pool.connection() as conn:
+        row = conn.execute(
+            "UPDATE rooms SET price_per_night = %s WHERE id = %s RETURNING id",
+            (body.price_per_night, room_id),
+        ).fetchone()
+    if not row:
+        raise HTTPException(404, "room not found")
+    return row
+
+
+@app.delete("/api/admin/rooms/{room_id}")
+def remove_room(room_id: int, _: dict = Depends(admin_user)):
+    return delete_row("rooms", room_id)
+
+
+@app.get("/api/admin/reviews")
+def all_reviews(_: dict = Depends(admin_user)):
+    with pool.connection() as conn:
+        return conn.execute(
+            "SELECT v.id, v.rating, v.original_text, v.translated_text, v.source_language, "
+            "v.created_at, h.name AS hotel FROM reviews v JOIN hotels h ON h.id = v.hotel_id "
+            "ORDER BY v.id DESC LIMIT 500"
+        ).fetchall()
+
+
+@app.delete("/api/admin/reviews/{review_id}")
+def remove_review(review_id: int, _: dict = Depends(admin_user)):
+    return delete_row("reviews", review_id)
+
+
+# The website. Mounted last so that API routes take precedence.
+app.mount("/", StaticFiles(directory=Path(__file__).parent / "static", html=True), name="site")
